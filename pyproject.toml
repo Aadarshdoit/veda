@@ -1,0 +1,22 @@
+[project]
+name = "veda"
+version = "0.1.0"
+description = "A secure, local-first personal AI agent"
+requires-python = ">=3.11,<4"
+dependencies = [
+  "pydantic>=2.11,<3",
+  "pydantic-settings>=2.8,<3",
+]
+
+[dependency-groups]
+dev = [
+  "pytest>=8.4,<10",
+]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+python_files = ["test_*.py"]
+python_classes = ["Test*"]
+python_functions = ["test_*"]
+pythonpath = ["."]
+addopts = "-ra"
