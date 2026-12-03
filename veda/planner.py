@@ -10,7 +10,9 @@ class Planner(Protocol):
 class MockProjectSummaryPlanner:
     def create_plan(self, task: Task) -> Plan:
         text = task.description.strip().lower()
-        if "project-summary" not in text.replace("_", "-"):
+        normalized = text.replace("-", " ").replace("_", " ")
+
+        if "project summary" not in normalized:
             return Plan(
                 steps=[
                     PlanStep(

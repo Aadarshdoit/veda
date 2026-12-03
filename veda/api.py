@@ -1,0 +1,207 @@
+import argparse
+from datetime import datetime, timezone
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import json
+from pathlib import Path
+import sys
+from urllib.parse import urlsplit
+from uuid import uuid4
+
+from pydantic import ValidationError
+
+from .config import VedaConfig
+from .planner import MockProjectSummaryPlanner
+from .runtime import AgentRuntime
+
+_LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
+_MAX_REQUEST_BYTES = 8192
+_MAX_OBJECTIVE_LENGTH = 4000
+
+
+def _is_local_host(value: str | None) -> bool:
+    if not value:
+        return False
+    try:
+        host = urlsplit(f"//{value}")
+        return (
+            host.hostname in _LOCAL_HOSTS
+            and host.username is None
+            and host.password is None
+            and not host.path
+        )
+    except ValueError:
+        return False
+
+
+def _is_local_origin(value: str | None) -> bool:
+    if value is None:
+        return True
+    try:
+        origin = urlsplit(value)
+    except ValueError:
+        return False
+    return (
+        origin.scheme == "http"
+        and origin.hostname in _LOCAL_HOSTS
+        and origin.username is None
+        and origin.password is None
+        and not origin.path
+        and not origin.query
+        and not origin.fragment
+    )
+
+
+def create_server(
+    config: VedaConfig, port: int = 8765
+) -> ThreadingHTTPServer:
+    runtime = AgentRuntime(
+        workspace=config.workspace,
+        approve_write=config.approve_write,
+        planner=MockProjectSummaryPlanner(),
+    )
+
+    class VedaApiHandler(BaseHTTPRequestHandler):
+        def _send_json(self, status: int, payload: dict[str, object]) -> None:
+            body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+            self.send_response(status)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.end_headers()
+            self.wfile.write(body)
+
+        def _local_request_allowed(self) -> bool:
+            return _is_local_host(self.headers.get("Host")) and _is_local_origin(
+                self.headers.get("Origin")
+            )
+
+        def do_GET(self) -> None:
+            if not self._local_request_allowed():
+                self._send_json(403, {"error": "local requests only"})
+                return
+            if urlsplit(self.path).path != "/api/health":
+                self._send_json(404, {"error": "not found"})
+                return
+            self._send_json(
+                200,
+                {
+                    "status": "ok",
+                    "runtime": "v1",
+                    "write_approval_enabled": runtime.approve_write,
+                },
+            )
+
+        def do_POST(self) -> None:
+            if not self._local_request_allowed():
+                self._send_json(403, {"error": "local requests only"})
+                return
+            if urlsplit(self.path).path != "/api/tasks":
+                self._send_json(404, {"error": "not found"})
+                return
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
+            if content_type.strip().lower() != "application/json":
+                self._send_json(415, {"error": "application/json is required"})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self._send_json(400, {"error": "a valid Content-Length is required"})
+                return
+            if content_length < 1:
+                self._send_json(400, {"error": "request body is required"})
+                return
+            if content_length > _MAX_REQUEST_BYTES:
+                self._send_json(413, {"error": "request body exceeds the size limit"})
+                return
+            try:
+                payload = json.loads(self.rfile.read(content_length))
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                self._send_json(400, {"error": "request body must be valid JSON"})
+                return
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"objective"}
+                or not isinstance(payload["objective"], str)
+            ):
+                self._send_json(
+                    400,
+                    {"error": "request must contain only a string objective"},
+                )
+                return
+            objective = payload["objective"]
+            if len(objective) > _MAX_OBJECTIVE_LENGTH:
+                self._send_json(413, {"error": "objective exceeds the size limit"})
+                return
+
+            try:
+                result = runtime.run(objective)
+            except ValidationError:
+                self._send_json(400, {"error": "objective must not be blank"})
+                return
+            except (OSError, RuntimeError, TypeError, ValueError) as exc:
+                self._send_json(
+                    500,
+                    {
+                        "error": "V1 runtime failed",
+                        "detail": type(exc).__name__,
+                    },
+                )
+                return
+
+            self._send_json(
+                200,
+                {
+                    "task_id": str(uuid4()),
+                    "created_at": datetime.now(timezone.utc).isoformat(),
+                    "result": result.model_dump(mode="json"),
+                },
+            )
+
+    return ThreadingHTTPServer(("127.0.0.1", port), VedaApiHandler)
+
+
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="Run the local-only VEDA V1 HTTP API"
+    )
+    parser.add_argument("--workspace", required=True, help="authorized workspace")
+    parser.add_argument(
+        "--approve-write",
+        action="store_true",
+        help="approve V1 creation of PROJECT_SUMMARY.md only",
+    )
+    parser.add_argument("--port", type=int, default=8765)
+    return parser
+
+
+def api_main(argv: list[str] | None = None) -> int:
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not 1 <= args.port <= 65535:
+        parser.error("--port must be between 1 and 65535")
+    try:
+        config = VedaConfig(
+            workspace=Path(args.workspace),
+            approve_write=args.approve_write,
+        )
+        server = create_server(config, args.port)
+    except (OSError, ValidationError, ValueError) as exc:
+        print(f"API configuration error: {exc}", file=sys.stderr)
+        return 2
+
+    print(
+        f"VEDA V1 API listening on http://127.0.0.1:{server.server_port} "
+        f"for workspace {config.workspace}"
+    )
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        print("\nStopping VEDA V1 API.")
+    finally:
+        server.server_close()
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(api_main())

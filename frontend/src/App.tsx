@@ -1,4 +1,4 @@
-import { useMemo, useState, type FormEvent, type ReactNode } from "react";
+import { useEffect, useMemo, useState, type FormEvent, type ReactNode } from "react";
 import {
   Activity, AlertTriangle, Archive, ArrowDownRight, ArrowRight, BookOpen,
   Brain, Check, ChevronDown, ChevronLeft, Circle, Clock3, Command, FileText,
@@ -9,8 +9,9 @@ import {
 import {
   demoApprovals, demoArtifacts, demoEvents, demoMemory, demoSources, demoTasks,
 } from "./demo";
+import { fetchV1Health, submitV1Objective } from "./api";
 import type {
-  AgentEvent, ApprovalRequest, MemoryRecord, Task,
+  AgentEvent, ApprovalRequest, MemoryRecord, Task, V1HealthResponse, V1TaskResponse,
 } from "./models";
 
 type Section =
@@ -43,10 +44,12 @@ const inspectorTabs: { name: InspectorTab; icon: typeof Command }[] = [
 ];
 
 const statusLabels: Record<Task["status"], string> = {
+  pending: "Pending",
   running: "In progress",
   completed: "Completed",
   queued: "Not connected",
   failed: "Interrupted",
+  denied: "Denied",
 };
 
 function readLocalTasks(): Task[] {
@@ -67,10 +70,31 @@ function readLocalTasks(): Task[] {
   }
 }
 
-function formatNow(): string {
-  return new Intl.DateTimeFormat(undefined, {
-    hour: "2-digit", minute: "2-digit",
-  }).format(new Date());
+function taskFromResponse(response: V1TaskResponse): Task {
+  const { result } = response;
+  const observations = new Map(
+    result.observations.map((observation) => [observation.step_name, observation]),
+  );
+  return {
+    id: response.task_id,
+    name: result.task.description.length > 44
+      ? `${result.task.description.slice(0, 44)}…`
+      : result.task.description,
+    objective: result.task.description,
+    status: result.status,
+    createdAt: new Intl.DateTimeFormat(undefined, {
+      dateStyle: "medium", timeStyle: "short",
+    }).format(new Date(response.created_at)),
+    project: "V1 local workspace",
+    plan: result.plan.steps.map((step, index) => ({
+      id: `${response.task_id}-${index}`,
+      name: step.name,
+      tool: step.tool,
+      status: step.status,
+      detail: observations.get(step.name)?.error ?? undefined,
+    })),
+    execution: result,
+  };
 }
 
 function App() {
@@ -85,6 +109,27 @@ function App() {
   const [expandedEvent, setExpandedEvent] = useState<string | null>("e2");
   const [approvals, setApprovals] = useState<ApprovalRequest[]>(demoApprovals);
   const [toast, setToast] = useState("");
+  const [apiHealth, setApiHealth] = useState<V1HealthResponse | null>(null);
+  const [apiChecking, setApiChecking] = useState(true);
+  const [submitting, setSubmitting] = useState(false);
+  const [objectiveError, setObjectiveError] = useState("");
+
+  useEffect(() => {
+    let active = true;
+    fetchV1Health()
+      .then((health) => {
+        if (active) setApiHealth(health);
+      })
+      .catch(() => {
+        if (active) setApiHealth(null);
+      })
+      .finally(() => {
+        if (active) setApiChecking(false);
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   const selectedTask = tasks.find((task) => task.id === selectedTaskId) ?? tasks[0];
   const taskEvents = selectedTask?.demo
@@ -98,25 +143,39 @@ function App() {
     [tasks, taskSearch],
   );
 
-  function startTask(event: FormEvent<HTMLFormElement>) {
+  async function startTask(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     const value = objective.trim();
-    if (!value) return;
-    const newTask: Task = {
-      id: `local-${crypto.randomUUID()}`,
-      name: value.length > 44 ? `${value.slice(0, 44)}…` : value,
-      objective: value,
-      status: "queued",
-      createdAt: `Today, ${formatNow()}`,
-      project: "Unassigned",
-      plan: [],
-    };
-    const localTasks = [newTask, ...tasks.filter((task) => !task.demo)];
-    localStorage.setItem("veda-local-task-records", JSON.stringify(localTasks));
-    setTasks([...localTasks, ...demoTasks]);
-    setSelectedTaskId(newTask.id);
-    setObjective("");
-    setSection("Tasks");
+    if (!value || submitting || !apiHealth) return;
+    setSubmitting(true);
+    setObjectiveError("");
+    try {
+      const response = await submitV1Objective(value);
+      const newTask = taskFromResponse(response);
+      const localTasks = [
+        newTask,
+        ...tasks.filter((task) => !task.demo && task.id !== newTask.id),
+      ];
+      setTasks([...localTasks, ...demoTasks]);
+      setSelectedTaskId(newTask.id);
+      setObjective("");
+      setSection("Command Center");
+      try {
+        localStorage.setItem("veda-local-task-records", JSON.stringify(localTasks));
+      } catch {
+        setObjectiveError("VEDA returned a result, but this browser could not save the task history.");
+      }
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : "The V1 task request failed.";
+      setObjectiveError(message);
+      if (message.startsWith("Cannot reach the local VEDA API")) {
+        setApiHealth(null);
+      }
+    } finally {
+      setSubmitting(false);
+    }
   }
 
   function decideApproval(id: string, status: "approved" | "denied") {
@@ -159,7 +218,7 @@ function App() {
             <div className="nav-label">SYSTEM</div>
             <button className={`nav-item${section === "Settings" ? " active" : ""}`} onClick={() => navigate("Settings")} aria-label="Settings"><Settings2 size={17} /><span>Settings</span></button>
             <div className="connection-card">
-              <span className="connection-dot" /><div><strong>Local mode</strong><small>Backend not connected</small></div>
+              <span className={`connection-dot${apiHealth ? " online" : ""}`} /><div><strong>{apiHealth ? "V1 API connected" : "Local mode"}</strong><small>{apiHealth ? apiHealth.write_approval_enabled ? "Writes enabled at API startup" : "Writes disabled by default" : apiChecking ? "Checking local API…" : "Backend not connected"}</small></div>
               <LockKeyhole size={14} />
             </div>
             <div className="user-row"><div className="user-avatar">R</div><div><strong>Workspace owner</strong><small>Private environment</small></div><ChevronDown size={14} /></div>
@@ -171,15 +230,15 @@ function App() {
         <header className="topbar">
           <div className="breadcrumbs"><span>VEDA</span><ChevronLeft size={13} className="crumb-chevron" /><strong>{section}</strong></div>
           <div className="topbar-right">
-            <span className="demo-pill"><span /> DEMO MODE</span>
+            <span className="demo-pill"><span /> {apiHealth ? "V1 API CONNECTED" : apiChecking ? "CHECKING API" : "DEMO MODE"}</span>
             <span className="top-separator" />
             <span className="date-label">{new Intl.DateTimeFormat(undefined, { weekday: "short", month: "short", day: "numeric" }).format(new Date())}</span>
             <button className="icon-button top-menu" aria-label="Open settings" onClick={() => navigate("Settings")}><Settings2 size={17} /></button>
           </div>
         </header>
         <div className="demo-notice">
-          <div className="demo-notice-icon"><AlertTriangle size={14} /></div>
-          <span><strong>DEMO ENVIRONMENT</strong><span className="notice-divider">/</span> Sample events and records are illustrative. No agent is connected; new objectives are saved locally and not executed.</span>
+          <div className="demo-notice-icon">{apiHealth ? <ShieldCheck size={14} /> : <AlertTriangle size={14} />}</div>
+          <span><strong>{apiHealth ? "V1 TASK API" : "DEMO ENVIRONMENT"}</strong><span className="notice-divider">/</span> {apiHealth ? "Command Center uses the local Python V1 runtime. Other sections and their sample records remain in DEMO MODE." : "Local V1 API is offline. Sample records are illustrative; objectives cannot be executed until the API is started."}</span>
           <button aria-label="Dismiss demo notice" onClick={(event) => event.currentTarget.parentElement?.classList.add("dismissed")}><X size={14} /></button>
         </div>
         <div className="page-scroll">
@@ -191,6 +250,10 @@ function App() {
               objective={objective}
               setObjective={setObjective}
               onSubmit={startTask}
+              apiHealth={apiHealth}
+              apiChecking={apiChecking}
+              submitting={submitting}
+              objectiveError={objectiveError}
               onSelectTask={setSelectedTaskId}
               onNavigate={navigate}
               inspectorTab={inspectorTab}
@@ -211,7 +274,7 @@ function App() {
           {section === "Artifacts" && <ArtifactsView />}
           {section === "Skills" && <SkillsView />}
           {section === "Activity" && <ActivityView events={demoEvents} />}
-          {section === "Settings" && <SettingsView />}
+          {section === "Settings" && <SettingsView apiHealth={apiHealth} />}
         </div>
       </main>
       {toast && <div className="toast"><ShieldCheck size={16} />{toast}</div>}
@@ -226,6 +289,10 @@ interface CommandWorkspaceProps {
   objective: string;
   setObjective: (value: string) => void;
   onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  apiHealth: V1HealthResponse | null;
+  apiChecking: boolean;
+  submitting: boolean;
+  objectiveError: string;
   onSelectTask: (id: string) => void;
   onNavigate: (section: Section) => void;
   inspectorTab: InspectorTab;
@@ -238,18 +305,25 @@ interface CommandWorkspaceProps {
 
 function CommandWorkspace(props: CommandWorkspaceProps) {
   const { task } = props;
-  const doneSteps = task.plan.filter((step) => step.status === "completed").length;
+  const doneSteps = task.plan.filter(
+    (step) => step.status === "completed" || step.status === "succeeded",
+  ).length;
   const progress = task.plan.length ? Math.round((doneSteps / task.plan.length) * 100) : 0;
+  const systemStatus = props.submitting
+    ? "V1 EXECUTING"
+    : props.apiHealth
+      ? "V1 READY"
+      : props.apiChecking ? "CHECKING API" : "API OFFLINE";
   return (
     <div className="command-layout">
       <section className="command-column">
         <div className="section-eyebrow"><span className="live-mark" /> COMMAND ENVIRONMENT <span className="eyebrow-line" /></div>
         <div className="command-heading">
           <div><h1>Command Center</h1><p>Direct an objective. Inspect every recorded action.</p></div>
-          <div className="system-state"><span className="state-dot" /> SYSTEM IDLE</div>
+          <div className="system-state"><span className={`state-dot${props.apiHealth ? " online" : ""}`} /> {systemStatus}</div>
         </div>
         <form className="objective-composer" onSubmit={props.onSubmit}>
-          <div className="composer-topline"><span><Command size={14} /> NEW OBJECTIVE</span><span className="composer-scope"><LockKeyhole size={12} /> LOCAL RECORD ONLY</span></div>
+          <div className="composer-topline"><span><Command size={14} /> NEW OBJECTIVE</span><span className="composer-scope"><LockKeyhole size={12} /> {props.apiHealth ? "LOCAL V1 RUNTIME" : "LOCAL API REQUIRED"}</span></div>
           <textarea
             value={props.objective}
             onChange={(event) => props.setObjective(event.target.value)}
@@ -258,9 +332,10 @@ function CommandWorkspace(props: CommandWorkspaceProps) {
             aria-label="New objective"
           />
           <div className="composer-footer">
-            <span>Execution unavailable · backend connection required</span>
-            <button type="submit" disabled={!props.objective.trim()}><span>Save objective</span><ArrowRight size={15} /></button>
+            <span>{props.apiHealth ? "Runs registered V1 tools in the configured workspace." : "Start the local V1 API to enable execution."}</span>
+            <button type="submit" disabled={!props.objective.trim() || !props.apiHealth || props.submitting}><span>{props.submitting ? "Executing…" : "Run V1 task"}</span><ArrowRight size={15} /></button>
           </div>
+          {props.objectiveError && <div className="objective-error" role="alert">{props.objectiveError}</div>}
         </form>
 
         <div className="workspace-block">
@@ -274,14 +349,14 @@ function CommandWorkspace(props: CommandWorkspaceProps) {
           </div>
           <div className="task-meta-line">
             <span><Clock3 size={13} /> {task.createdAt}</span><span><FolderKanban size={13} /> {task.project}</span>
-            <span className="mono-muted">{task.demo ? "DEMO RECORD" : "LOCAL RECORD"}</span>
+            <span className="mono-muted">{task.demo ? "DEMO RECORD" : task.execution ? "V1 EXECUTION" : "LOCAL RECORD"}</span>
           </div>
           <div className="plan-head"><div><span className="block-kicker">PLAN</span><span className="plan-count">{task.plan.length} steps</span></div><span className="progress-caption">{task.plan.length ? `${doneSteps} of ${task.plan.length} complete` : "Not generated"}</span></div>
           {task.plan.length ? (
             <div className="plan-list">
               {task.plan.map((step, index) => (
                 <div className={`plan-row ${step.status}`} key={step.id}>
-                  <div className="step-marker">{step.status === "completed" ? <Check size={12} /> : step.status === "running" ? <span /> : step.status === "failed" ? <X size={11} /> : <span className="step-number">{String(index + 1).padStart(2, "0")}</span>}</div>
+                  <div className="step-marker">{step.status === "completed" || step.status === "succeeded" ? <Check size={12} /> : step.status === "running" ? <span /> : step.status === "failed" || step.status === "denied" ? <X size={11} /> : <span className="step-number">{String(index + 1).padStart(2, "0")}</span>}</div>
                   <div className="step-copy"><strong>{step.name}</strong>{step.detail && <small>{step.detail}</small>}</div>
                   <span className="step-tool">{step.tool ?? "PLANNING"}</span>
                   <span className={`step-status ${step.status}`}>{step.status}</span>
@@ -289,9 +364,11 @@ function CommandWorkspace(props: CommandWorkspaceProps) {
               ))}
             </div>
           ) : (
-            <div className="empty-plan"><div className="empty-plan-symbol"><Zap size={17} /></div><div><strong>Plan not available</strong><p>This objective is stored locally. Connect the VEDA backend to understand and plan it.</p></div><span className="not-connected-label">NOT CONNECTED</span></div>
+            <div className="empty-plan"><div className="empty-plan-symbol"><Zap size={17} /></div><div><strong>Plan not available</strong><p>{task.demo ? "This demonstration record does not contain a plan." : "This local task record has no V1 execution result."}</p></div><span className="not-connected-label">NO RESULT</span></div>
           )}
           <div className="progress-track"><span style={{ width: `${progress}%` }} /></div>
+          {task.execution?.error && <div className="execution-error"><strong>V1 result:</strong> {task.execution.error}</div>}
+          {task.execution?.verifier && <div className={`verification-result${task.execution.verifier.success ? " success" : " failure"}`}><ShieldCheck size={14} /><span>Independent verification {task.execution.verifier.success ? "passed" : "failed"}</span>{typeof task.execution.verifier.evidence.path === "string" && <code>{task.execution.verifier.evidence.path}</code>}</div>}
         </div>
 
         <div className="recent-task-strip">
@@ -306,7 +383,7 @@ function CommandWorkspace(props: CommandWorkspaceProps) {
             ))}
           </div>
         </div>
-        <div className="workspace-footnote"><ShieldCheck size={14} /> Tool calls and approvals are not connected in this frontend.</div>
+        <div className="workspace-footnote"><ShieldCheck size={14} /> {task.execution ? "Execution and security decisions returned by the local Python V1 runtime." : "Demo task activity is illustrative; V1 tools are only shown as executed when a real result is present."}</div>
       </section>
       <IntelligencePanel {...props} />
     </div>
@@ -314,8 +391,9 @@ function CommandWorkspace(props: CommandWorkspaceProps) {
 }
 
 function IntelligencePanel({
-  events, inspectorTab, setInspectorTab, approvals, expandedEvent, setExpandedEvent, onDecision,
+  task, events, inspectorTab, setInspectorTab, approvals, expandedEvent, setExpandedEvent, onDecision,
 }: CommandWorkspaceProps) {
+  const execution = task.execution;
   const visibleEvents = events.filter((event) => {
     if (inspectorTab === "Tools") return event.kind === "tool";
     if (inspectorTab === "Observations") return event.kind === "observation";
@@ -323,7 +401,20 @@ function IntelligencePanel({
     return inspectorTab === "Activity";
   });
   let content: ReactNode;
-  if (inspectorTab === "Context") {
+  if (execution && inspectorTab === "Context") {
+    content = <div className="context-list"><div className="context-item"><span>OBJECTIVE SOURCE</span><strong>User-provided</strong><small>Untrusted input · task-scoped</small></div><div className="context-item"><span>RUNTIME</span><strong>Python V1</strong><small>Deterministic planner and registered tools</small></div><div className="context-item"><span>WORKSPACE</span><strong>Configured local workspace</strong><small>Filesystem path omitted from API response</small></div></div>;
+  } else if (execution && inspectorTab === "Decisions") {
+    content = <EmptyState title="No decision record exposed by V1" detail="This runtime returns plans and tool results, but not planner decision rationales." />;
+  } else if (execution && inspectorTab === "Research") {
+    content = <EmptyState title="No V1 research tools" detail="The current Python V1 registry does not provide web research." />;
+  } else if (execution && inspectorTab === "Approvals") {
+    const denied = execution.observations.filter((observation) => !observation.success);
+    content = denied.length
+      ? <V1ExecutionPanel execution={execution} tab="Approvals" />
+      : <EmptyState title="No V1 permission denial recorded" detail="This result contains no denied tool observations. Write approval is configured when the API starts." />;
+  } else if (execution) {
+    content = <V1ExecutionPanel execution={execution} tab={inspectorTab} />;
+  } else if (inspectorTab === "Context") {
     content = <div className="context-list"><div className="context-item"><span>OBJECTIVE SOURCE</span><strong>User-provided</strong><small>Untrusted input · task-scoped</small></div><div className="context-item"><span>WORKSPACE</span><strong>Not connected</strong><small>No filesystem access from this interface</small></div><div className="context-item"><span>MEMORY</span><strong>No live retrieval</strong><small>Memory panel contains demo records only</small></div></div>;
   } else if (inspectorTab === "Approvals") {
     const pending = approvals.filter((approval) => approval.status === "pending");
@@ -333,12 +424,20 @@ function IntelligencePanel({
   } else {
     content = visibleEvents.length ? <EventList events={visibleEvents} expandedEvent={expandedEvent} setExpandedEvent={setExpandedEvent} /> : <EmptyState title={`No ${inspectorTab.toLowerCase()} recorded`} detail="Events will appear here when the backend emits them." />;
   }
-  const visibleCount = inspectorTab === "Approvals"
-    ? approvals.filter((item) => item.status === "pending").length
-    : visibleEvents.length;
+  const visibleCount = execution
+    ? inspectorTab === "Activity"
+      ? execution.plan.steps.length + execution.observations.length + (execution.verifier ? 1 : 0)
+      : inspectorTab === "Tools" || inspectorTab === "Observations"
+        ? execution.observations.length
+        : inspectorTab === "Approvals"
+          ? execution.observations.filter((observation) => !observation.success).length
+          : 0
+    : inspectorTab === "Approvals"
+      ? approvals.filter((item) => item.status === "pending").length
+      : visibleEvents.length;
   return (
     <aside className="inspector">
-      <div className="inspector-heading"><div><span className="block-kicker">LIVE INTELLIGENCE</span><span className="inspector-title">Inspector</span></div><span className="demo-inline">DEMO DATA</span></div>
+      <div className="inspector-heading"><div><span className="block-kicker">LIVE INTELLIGENCE</span><span className="inspector-title">Inspector</span></div><span className="demo-inline">{execution ? "V1 RESULT" : "DEMO DATA"}</span></div>
       <div className="inspector-tabs" role="tablist" aria-label="Intelligence views">
         {inspectorTabs.map(({ name, icon: Icon }) => (
           <button key={name} className={`inspector-tab${inspectorTab === name ? " active" : ""}`} onClick={() => setInspectorTab(name)} role="tab" aria-selected={inspectorTab === name} title={name}>
@@ -350,9 +449,51 @@ function IntelligencePanel({
         <div className="stream-label"><span>{inspectorTab.toUpperCase()}</span><span>{visibleCount} {inspectorTab === "Approvals" ? "PENDING" : "EVENTS"}</span></div>
         {content}
       </div>
-      <div className="inspector-footer"><span className="stream-connection" /><span>DEMO STREAM · No SSE connection</span></div>
+      <div className="inspector-footer"><span className={`stream-connection${execution ? " connected" : ""}`} /><span>{execution ? "V1 RESULT · Local runtime response" : "DEMO STREAM · No SSE connection"}</span></div>
     </aside>
   );
+}
+
+function V1ExecutionPanel({ execution, tab }: { execution: NonNullable<Task["execution"]>; tab: InspectorTab }) {
+  const failed = execution.observations.filter((observation) => !observation.success);
+  if (tab === "Approvals") {
+    return <div className="actual-results">{failed.map((observation, index) => {
+      const approvalRequired = observation.error?.includes("require_approval") ?? false;
+      return <article className={`actual-observation${approvalRequired ? " approval-required" : " failed"}`} key={`${observation.step_name}-${index}`}>
+        <div className="actual-observation-heading"><strong>{approvalRequired ? "Approval required by V1 policy" : "Tool denied or failed"}</strong><span>{observation.tool}</span></div>
+        <p>{observation.error ?? "Tool execution did not succeed."}</p>
+        <small>No action was authorized by the frontend.</small>
+      </article>;
+    })}</div>;
+  }
+  if (tab === "Activity") {
+    return <div className="actual-results">
+      <div className="actual-run-status"><span>PYTHON V1 RESULT</span><strong className={execution.status}>{execution.status.toUpperCase()}</strong></div>
+      {execution.error && <p className="actual-run-error">{execution.error}</p>}
+      <div className="detail-label">PLAN STEP RESULTS</div>
+      {execution.plan.steps.map((step, index) => <div className={`actual-step ${step.status}`} key={`${step.name}-${index}`}><span>{String(index + 1).padStart(2, "0")}</span><strong>{step.name}</strong><code>{step.tool}</code><small>{step.status}</small></div>)}
+      <div className="detail-label">TOOL OBSERVATIONS</div>
+      {execution.observations.length ? execution.observations.map((observation, index) => <div className="actual-observation-summary" key={`${observation.step_name}-${index}`}><span className={observation.success ? "success-dot" : "failure-dot"} /><div><strong>{observation.step_name}</strong><small>{observation.tool} · {observation.success ? "success" : "failed"}</small>{observation.error && <p>{observation.error}</p>}</div></div>) : <div className="empty-inline">No tool observations were returned.</div>}
+      {execution.verifier && <div className={`actual-verification${execution.verifier.success ? " success" : " failure"}`}><ShieldCheck size={14} /><span>Independent verification {execution.verifier.success ? "passed" : "failed"}</span></div>}
+    </div>;
+  }
+  if (tab === "Tools" || tab === "Observations") {
+    return <div className="actual-results">
+      {!execution.observations.length && <EmptyState title="No tool observations" detail="The V1 runtime returned no tool results for this task." />}
+      {execution.observations.map((observation, index) => {
+        const step = execution.plan.steps.find((item) => item.name === observation.step_name);
+        return <details className={`actual-observation${observation.success ? "" : " failed"}`} key={`${observation.step_name}-${index}`}>
+          <summary><span className={observation.success ? "success-dot" : "failure-dot"} /><strong>{observation.tool}</strong><small>{observation.success ? "success" : "failed"}</small></summary>
+          <div className="actual-observation-body"><span>{observation.step_name}</span>
+            {step && <><div className="detail-label">ARGUMENTS</div><pre>{JSON.stringify(step.arguments, null, 2)}</pre></>}
+            <div className="detail-label">RESULT EVIDENCE</div><pre>{JSON.stringify(observation.evidence, null, 2)}</pre>
+            {observation.error && <p>{observation.error}</p>}
+          </div>
+        </details>;
+      })}
+    </div>;
+  }
+  return <EmptyState title="No V1 record for this view" detail="The V1 response contains task, plan, observations, and verification only." />;
 }
 
 function EventList({ events, expandedEvent, setExpandedEvent }: { events: AgentEvent[]; expandedEvent: string | null; setExpandedEvent: (id: string | null) => void }) {
@@ -439,7 +580,7 @@ function TasksView({ tasks, selectedTask, search, setSearch, onSelect, onNew }: 
         <div className="task-detail-title"><h2>{selectedTask.name}</h2><StatusTag status={selectedTask.status} /></div>
         <p className="task-objective">{selectedTask.objective}</p>
         <div className="detail-facts"><span>CREATED<strong>{selectedTask.createdAt}</strong></span><span>PROJECT<strong>{selectedTask.project}</strong></span><span>PLAN<strong>{selectedTask.plan.length ? `${selectedTask.plan.length} steps` : "Not generated"}</strong></span></div>
-        <div className="detail-section-title">Execution record <span>{selectedTask.demo ? "DEMO" : "NOT CONNECTED"}</span></div>
+        <div className="detail-section-title">Execution record <span>{selectedTask.demo ? "DEMO" : selectedTask.execution ? "V1 RESULT" : "NOT CONNECTED"}</span></div>
         {selectedTask.plan.length ? selectedTask.plan.map((step) => <div className={`history-row ${step.status}`} key={step.id}><EventMarker kind={step.status === "failed" ? "system" : step.tool ? "tool" : "decision"} /><strong>{step.name}</strong><span>{step.status}</span></div>) : <div className="empty-inline">Execution will appear when the backend is connected.</div>}
       </div>}
     </div>
@@ -528,10 +669,10 @@ function ActivityView({ events }: { events: AgentEvent[] }) {
   </div>;
 }
 
-function SettingsView() {
+function SettingsView({ apiHealth }: { apiHealth: V1HealthResponse | null }) {
   return <div className="content-page"><PageHeader eyebrow="SYSTEM / CONFIGURATION" title="Settings" description="Connection state and frontend preferences." />
     <div className="settings-sheet">
-      <section className="settings-group"><div className="settings-group-title"><span>BACKEND CONNECTION</span><span className="offline-label"><i /> OFFLINE</span></div><div className="setting-row"><div><strong>Agent runtime</strong><p>The Python V1 runtime is not connected to this frontend.</p></div><span className="setting-value">No API endpoint</span></div><div className="setting-row"><div><strong>Event stream</strong><p>Server-Sent Events are not yet available.</p></div><span className="setting-value">Disconnected</span></div><div className="setting-row"><div><strong>Approval service</strong><p>Demo decisions are local UI state and grant no real permissions.</p></div><span className="setting-value">Demo only</span></div></section>
+      <section className="settings-group"><div className="settings-group-title"><span>BACKEND CONNECTION</span><span className="offline-label"><i /> {apiHealth ? "V1 API ONLINE" : "OFFLINE"}</span></div><div className="setting-row"><div><strong>Agent runtime</strong><p>{apiHealth ? "Command Center submits directly to the configured Python V1 runtime." : "Start the local Python V1 API to enable task execution."}</p></div><span className="setting-value">{apiHealth ? "Connected" : "Disconnected"}</span></div><div className="setting-row"><div><strong>Event stream</strong><p>Server-Sent Events are not yet available.</p></div><span className="setting-value">Disconnected</span></div><div className="setting-row"><div><strong>Write approval</strong><p>API startup configuration is fixed for this process; the browser cannot grant permission.</p></div><span className="setting-value">{apiHealth?.write_approval_enabled ? "Enabled at startup" : "Disabled"}</span></div></section>
       <section className="settings-group"><div className="settings-group-title">LOCAL EXPERIENCE</div><div className="setting-row"><div><strong>Task records</strong><p>New objectives are stored in this browser only.</p></div><span className="setting-value">Local storage</span></div><div className="setting-row"><div><strong>Sample data</strong><p>Demonstration tasks, records, sources and events are clearly labelled.</p></div><span className="setting-value">Enabled</span></div></section>
     </div>
   </div>;

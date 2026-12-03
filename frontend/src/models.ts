@@ -1,5 +1,5 @@
-export type TaskStatus = "running" | "completed" | "queued" | "failed";
-export type StepStatus = "completed" | "running" | "pending" | "failed";
+export type TaskStatus = "pending" | "running" | "completed" | "queued" | "failed" | "denied";
+export type StepStatus = "completed" | "running" | "pending" | "failed" | "denied" | "skipped" | "succeeded";
 export type EventKind = "decision" | "tool" | "observation" | "approval" | "system";
 export type ApprovalStatus = "pending" | "approved" | "denied";
 
@@ -25,6 +25,54 @@ export interface Task {
   project: string;
   plan: PlanStep[];
   demo?: boolean;
+  execution?: V1TaskResult;
+}
+
+export interface V1HealthResponse {
+  status: "ok";
+  runtime: "v1";
+  write_approval_enabled: boolean;
+}
+
+export interface V1PlanStepResult {
+  name: string;
+  tool: string;
+  arguments: Record<string, unknown>;
+  status: "pending" | "running" | "succeeded" | "failed" | "denied" | "skipped";
+}
+
+export interface V1ToolObservation {
+  step_name: string;
+  tool: string;
+  success: boolean;
+  evidence: Record<string, unknown>;
+  error: string | null;
+}
+
+export interface V1VerifierResult {
+  success: boolean;
+  evidence: Record<string, unknown>;
+  failures: string[];
+}
+
+export interface V1TaskResult {
+  task: {
+    description: string;
+    status: TaskStatus;
+  };
+  plan: {
+    steps: V1PlanStepResult[];
+  };
+  observations: V1ToolObservation[];
+  verifier: V1VerifierResult | null;
+  status: TaskStatus;
+  error: string | null;
+}
+
+export interface V1TaskResponse {
+  task_id: string;
+  created_at: string;
+  result: V1TaskResult;
 }
 
 export interface ToolCall {
