@@ -4,18 +4,36 @@ from typing import Sequence
 from pydantic import ValidationError
 
 from .config import VedaConfig
-from .planner import MockProjectSummaryPlanner
+from .llm import LLMConfigurationError, LLMError, SUPPORTED_PROVIDERS
+from .planner import PlanValidationError, create_planner
 from .runtime import AgentRuntime
 
 
 def build_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description="Veda Core v0.1")
-    parser.add_argument("task", help="task for the deterministic Veda planner")
+    parser.add_argument("task", help="task for the Veda planner")
     parser.add_argument("--workspace", required=True, help="authorized workspace")
     parser.add_argument(
         "--approve-write",
         action="store_true",
         help="approve creation of PROJECT_SUMMARY.md only",
+    )
+    parser.add_argument(
+        "--provider",
+        choices=list(SUPPORTED_PROVIDERS),
+        default=None,
+        help="planner provider ('mock' or 'groq'; defaults to VEDA_PROVIDER or 'mock')",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="model ID for the selected LLM provider (defaults to VEDA_MODEL)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="LLM request timeout in seconds (defaults to VEDA_TIMEOUT)",
     )
     return parser
 
@@ -24,21 +42,34 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
     parser = build_parser()
     args = parser.parse_args(argv)
 
+    config_kwargs: dict[str, object] = {
+        "workspace": args.workspace,
+        "approve_write": args.approve_write,
+    }
+    if args.provider is not None:
+        config_kwargs["provider"] = args.provider
+    if args.model is not None:
+        config_kwargs["model"] = args.model
+    if args.timeout is not None:
+        config_kwargs["timeout"] = args.timeout
+
     try:
-        config = VedaConfig(
-            workspace=args.workspace,
-            approve_write=args.approve_write,
-        )
-    except (ValidationError, ValueError) as exc:
+        config = VedaConfig(**config_kwargs)
+        planner = create_planner(config)
+    except (ValidationError, ValueError, LLMConfigurationError) as exc:
         print(f"Configuration error: {exc}")
         return 2
 
     runtime = AgentRuntime(
         workspace=config.workspace,
         approve_write=config.approve_write,
-        planner=MockProjectSummaryPlanner(),
+        planner=planner,
     )
-    result = runtime.run(args.task)
+    try:
+        result = runtime.run(args.task)
+    except (LLMError, PlanValidationError, ValidationError) as exc:
+        print(f"Task error: {exc}")
+        return 1
 
     print(f"Task status: {result.status.value}")
     if result.error:

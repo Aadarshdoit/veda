@@ -106,7 +106,10 @@ class AgentRuntime:
                     overall_status = TaskStatus.FAILED
                     error = "independent report verification failed"
 
-        if overall_status == TaskStatus.COMPLETED:
+        requires_report = any(
+            step.tool == "create_report" for step in plan.steps
+        )
+        if overall_status == TaskStatus.COMPLETED and requires_report:
             if report_content is None or verifier_result is None:
                 overall_status = TaskStatus.FAILED
                 error = "plan completed without a verified project report"

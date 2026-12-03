@@ -10,7 +10,13 @@ from uuid import uuid4
 from pydantic import ValidationError
 
 from .config import VedaConfig
-from .planner import MockProjectSummaryPlanner
+from .llm import (
+    LLMConfigurationError,
+    LLMError,
+    LLMRateLimitError,
+    SUPPORTED_PROVIDERS,
+)
+from .planner import PlanValidationError, Planner, create_planner
 from .runtime import AgentRuntime
 
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -52,12 +58,15 @@ def _is_local_origin(value: str | None) -> bool:
 
 
 def create_server(
-    config: VedaConfig, port: int = 8765
+    config: VedaConfig,
+    port: int = 8765,
+    planner: Planner | None = None,
 ) -> ThreadingHTTPServer:
+    resolved_planner = planner if planner is not None else create_planner(config)
     runtime = AgentRuntime(
         workspace=config.workspace,
         approve_write=config.approve_write,
-        planner=MockProjectSummaryPlanner(),
+        planner=resolved_planner,
     )
 
     class VedaApiHandler(BaseHTTPRequestHandler):
@@ -139,6 +148,33 @@ def create_server(
             except ValidationError:
                 self._send_json(400, {"error": "objective must not be blank"})
                 return
+            except PlanValidationError as exc:
+                self._send_json(
+                    422,
+                    {
+                        "error": "plan validation failed",
+                        "detail": str(exc),
+                    },
+                )
+                return
+            except LLMRateLimitError as exc:
+                self._send_json(
+                    429,
+                    {
+                        "error": "LLM provider rate limit exceeded",
+                        "detail": type(exc).__name__,
+                    },
+                )
+                return
+            except LLMError as exc:
+                self._send_json(
+                    502,
+                    {
+                        "error": "LLM planning failed",
+                        "detail": type(exc).__name__,
+                    },
+                )
+                return
             except (OSError, RuntimeError, TypeError, ValueError) as exc:
                 self._send_json(
                     500,
@@ -172,6 +208,23 @@ def build_parser() -> argparse.ArgumentParser:
         help="approve V1 creation of PROJECT_SUMMARY.md only",
     )
     parser.add_argument("--port", type=int, default=8765)
+    parser.add_argument(
+        "--provider",
+        choices=list(SUPPORTED_PROVIDERS),
+        default=None,
+        help="planner provider ('mock' or 'groq'; defaults to VEDA_PROVIDER or 'mock')",
+    )
+    parser.add_argument(
+        "--model",
+        default=None,
+        help="model ID for the selected LLM provider (defaults to VEDA_MODEL)",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help="LLM request timeout in seconds (defaults to VEDA_TIMEOUT)",
+    )
     return parser
 
 
@@ -180,13 +233,22 @@ def api_main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     if not 1 <= args.port <= 65535:
         parser.error("--port must be between 1 and 65535")
+
+    config_kwargs: dict[str, object] = {
+        "workspace": Path(args.workspace),
+        "approve_write": args.approve_write,
+    }
+    if args.provider is not None:
+        config_kwargs["provider"] = args.provider
+    if args.model is not None:
+        config_kwargs["model"] = args.model
+    if args.timeout is not None:
+        config_kwargs["timeout"] = args.timeout
+
     try:
-        config = VedaConfig(
-            workspace=Path(args.workspace),
-            approve_write=args.approve_write,
-        )
+        config = VedaConfig(**config_kwargs)
         server = create_server(config, args.port)
-    except (OSError, ValidationError, ValueError) as exc:
+    except (OSError, ValidationError, ValueError, LLMConfigurationError) as exc:
         print(f"API configuration error: {exc}", file=sys.stderr)
         return 2
 

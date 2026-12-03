@@ -7,6 +7,14 @@ import pytest
 
 from veda.api import create_server
 from veda.config import VedaConfig
+from veda.llm import (
+    LLMAuthenticationError,
+    LLMConfigurationError,
+    LLMMessage,
+    LLMRateLimitError,
+    LLMResponse,
+)
+from veda.planner import LLMPlanner
 
 
 @pytest.fixture
@@ -155,3 +163,131 @@ def test_api_rejects_non_local_browser_origins(api_server) -> None:
     assert status == 403
     assert payload["error"] == "local requests only"
     assert not (workspace / "PROJECT_SUMMARY.md").exists()
+
+
+def test_api_groq_requires_api_key_at_server_creation(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setattr("veda.config.PROJECT_ROOT", tmp_path)
+    monkeypatch.delenv("GROQ_API_KEY", raising=False)
+    config = VedaConfig(workspace=tmp_path, approve_write=True, provider="groq")
+    with pytest.raises(LLMConfigurationError, match="GROQ_API_KEY"):
+        create_server(config, port=0)
+
+
+def test_api_runs_with_llm_planner_and_enforces_security_without_key_leak(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname="veda-groq-api"\ndescription="Groq API test"\n',
+        encoding="utf-8",
+    )
+    (tmp_path / ".env").write_text("TOKEN=must-not-leak", encoding="utf-8")
+    secret = "gsk_api_secret_must_never_appear"
+    monkeypatch.setenv("GROQ_API_KEY", secret)
+
+    class _FakeProvider:
+        provider_name = "groq"
+        model_id = "llama-3.3-70b-versatile"
+
+        def __init__(self) -> None:
+            self.mode = "valid"
+
+        def generate(
+            self,
+            messages: list[LLMMessage],
+            *,
+            response_format=None,
+            temperature: float = 0.0,
+        ) -> LLMResponse:
+            if self.mode == "rate_limit":
+                raise LLMRateLimitError(f"rate limited ({secret})")
+            if self.mode == "auth_error":
+                raise LLMAuthenticationError("invalid key")
+            if self.mode == "bad_plan":
+                return LLMResponse(
+                    content=json.dumps(
+                        {
+                            "supported": True,
+                            "steps": [
+                                {
+                                    "name": "Shell",
+                                    "tool": "run_shell",
+                                    "arguments": {},
+                                }
+                            ],
+                        }
+                    ),
+                    model=self.model_id,
+                    provider=self.provider_name,
+                )
+            return LLMResponse(
+                content=json.dumps(
+                    {
+                        "supported": True,
+                        "steps": [
+                            {
+                                "name": "List workspace",
+                                "tool": "list_files",
+                                "arguments": {},
+                            },
+                            {
+                                "name": "Read metadata",
+                                "tool": "read_text",
+                                "arguments": {"path": "pyproject.toml"},
+                            },
+                            {
+                                "name": "Create report",
+                                "tool": "create_report",
+                                "arguments": {},
+                            },
+                        ],
+                    }
+                ),
+                model=self.model_id,
+                provider=self.provider_name,
+            )
+
+    provider = _FakeProvider()
+    config = VedaConfig(workspace=tmp_path, approve_write=True, provider="groq")
+    server = create_server(config, port=0, planner=LLMPlanner(provider))
+    thread = Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    host, port = server.server_address
+    try:
+        status, payload = post_json(
+            host,
+            port,
+            {"objective": "Inspect workspace and create a project summary"},
+        )
+        assert status == 200
+        assert payload["result"]["status"] == "completed"
+        assert (tmp_path / "PROJECT_SUMMARY.md").is_file()
+        assert secret not in json.dumps(payload)
+        assert "must-not-leak" not in json.dumps(payload)
+
+        provider.mode = "bad_plan"
+        status_bad, payload_bad = post_json(
+            host, port, {"objective": "Run a shell command"}
+        )
+        assert status_bad == 422
+        assert payload_bad["error"] == "plan validation failed"
+
+        provider.mode = "rate_limit"
+        status_rl, payload_rl = post_json(
+            host, port, {"objective": "Summarize"}
+        )
+        assert status_rl == 429
+        assert secret not in json.dumps(payload_rl)
+
+        provider.mode = "auth_error"
+        status_auth, payload_auth = post_json(
+            host, port, {"objective": "Summarize"}
+        )
+        assert status_auth == 502
+        assert payload_auth["error"] == "LLM planning failed"
+    finally:
+        server.shutdown()
+        thread.join()
+        server.server_close()

@@ -1,6 +1,6 @@
 from pathlib import Path
 
-from veda.models import Plan, PlanStep, StepStatus, Task, TaskStatus
+from veda.models import Plan, PlanStep, StepStatus, Task, TaskStatus, VerifierResult
 from veda.planner import MockProjectSummaryPlanner
 from veda.runtime import AgentRuntime
 
@@ -64,7 +64,7 @@ def test_runtime_denies_overwrite(tmp_path: Path) -> None:
     assert report.read_text(encoding="utf-8") == "existing"
 
 
-def test_runtime_does_not_complete_empty_or_unverified_plan(
+def test_runtime_does_not_complete_empty_plan(
     tmp_path: Path,
 ) -> None:
     empty_runtime = AgentRuntime(
@@ -74,17 +74,129 @@ def test_runtime_does_not_complete_empty_or_unverified_plan(
     assert empty_result.status == TaskStatus.FAILED
     assert empty_result.error == "planner returned an empty plan"
 
-    incomplete_plan = Plan(
+
+def test_runtime_completes_list_files_only_task_without_report(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "notes.txt").write_text("hello", encoding="utf-8")
+    plan = Plan(steps=[PlanStep(name="List workspace", tool="list_files")])
+    runtime = AgentRuntime(tmp_path, approve_write=False, planner=StaticPlanner(plan))
+
+    result = runtime.run("List the files in the workspace")
+
+    assert result.status == TaskStatus.COMPLETED
+    assert result.error is None
+    assert result.verifier is None
+    assert plan.steps[0].status == StepStatus.SUCCEEDED
+    assert result.observations[0].success is True
+    assert "notes.txt" in result.observations[0].evidence["entries"]
+    assert not (tmp_path / "PROJECT_SUMMARY.md").exists()
+
+
+def test_runtime_completes_read_text_only_task_without_report(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "readme.txt").write_text("veda readme", encoding="utf-8")
+    plan = Plan(
         steps=[
-            PlanStep(name="List", tool="list_files"),
+            PlanStep(
+                name="Read readme",
+                tool="read_text",
+                arguments={"path": "readme.txt"},
+            )
         ]
     )
-    incomplete_runtime = AgentRuntime(
-        tmp_path, False, StaticPlanner(incomplete_plan)
+    runtime = AgentRuntime(tmp_path, approve_write=False, planner=StaticPlanner(plan))
+
+    result = runtime.run("Read readme.txt")
+
+    assert result.status == TaskStatus.COMPLETED
+    assert result.error is None
+    assert result.verifier is None
+    assert plan.steps[0].status == StepStatus.SUCCEEDED
+    assert result.observations[0].evidence["text"] == "veda readme"
+    assert not (tmp_path / "PROJECT_SUMMARY.md").exists()
+
+
+def test_runtime_report_task_requires_valid_observations_and_verification(
+    tmp_path: Path,
+) -> None:
+    plan_without_observations = Plan(
+        steps=[PlanStep(name="Create report", tool="create_report")]
     )
-    incomplete_result = incomplete_runtime.run(TASK)
-    assert incomplete_result.status == TaskStatus.FAILED
-    assert incomplete_result.error == "plan completed without a verified project report"
+    runtime = AgentRuntime(
+        tmp_path, approve_write=True, planner=StaticPlanner(plan_without_observations)
+    )
+
+    result = runtime.run(TASK)
+
+    assert result.status == TaskStatus.FAILED
+    assert result.error == "report could not be built from valid observations"
+    assert result.verifier is None
+    assert not (tmp_path / "PROJECT_SUMMARY.md").exists()
+
+
+def test_runtime_marks_task_failed_when_report_verification_fails(
+    tmp_path: Path, monkeypatch
+) -> None:
+    (tmp_path / "pyproject.toml").write_text(
+        '[project]\nname="veda"\n',
+        encoding="utf-8",
+    )
+    runtime = AgentRuntime(
+        tmp_path, approve_write=True, planner=MockProjectSummaryPlanner()
+    )
+    monkeypatch.setattr(
+        runtime.verifier,
+        "verify_report",
+        lambda workspace, content: VerifierResult(
+            success=False,
+            evidence={"path": "PROJECT_SUMMARY.md"},
+            failures=["report content differs from generated content"],
+        ),
+    )
+
+    result = runtime.run(TASK)
+
+    assert result.status == TaskStatus.FAILED
+    assert result.error == "independent report verification failed"
+    assert result.verifier is not None
+    assert result.verifier.success is False
+
+
+def test_runtime_failed_or_denied_tool_does_not_complete(
+    tmp_path: Path,
+) -> None:
+    missing_file_plan = Plan(
+        steps=[
+            PlanStep(
+                name="Read missing",
+                tool="read_text",
+                arguments={"path": "missing.txt"},
+            )
+        ]
+    )
+    failed_result = AgentRuntime(
+        tmp_path, approve_write=False, planner=StaticPlanner(missing_file_plan)
+    ).run("Read missing.txt")
+    assert failed_result.status == TaskStatus.FAILED
+    assert missing_file_plan.steps[0].status == StepStatus.FAILED
+
+    (tmp_path / ".env").write_text("SECRET=nope", encoding="utf-8")
+    denied_plan = Plan(
+        steps=[
+            PlanStep(
+                name="Read protected env",
+                tool="read_text",
+                arguments={"path": ".env"},
+            )
+        ]
+    )
+    denied_result = AgentRuntime(
+        tmp_path, approve_write=False, planner=StaticPlanner(denied_plan)
+    ).run("Read .env")
+    assert denied_result.status == TaskStatus.DENIED
+    assert denied_plan.steps[0].status == StepStatus.DENIED
 
 
 def test_runtime_denies_unknown_tools_and_marks_remaining_steps_skipped(
