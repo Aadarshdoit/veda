@@ -72,6 +72,8 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         return 1
 
     print(f"Task status: {result.status.value}")
+    if result.summary:
+        print(f"Summary: {result.summary}")
     if result.error:
         print(f"Task error: {result.error}")
     print("Steps:")

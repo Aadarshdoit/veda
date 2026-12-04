@@ -1,5 +1,5 @@
 from enum import StrEnum
-from typing import Any
+from typing import Any, Literal
 
 from pydantic import BaseModel, Field, field_validator
 
@@ -59,6 +59,14 @@ class VerifierResult(BaseModel):
     failures: list[str] = Field(default_factory=list)
 
 
+class AgentDecision(BaseModel):
+    decision: Literal["action", "complete", "blocked"]
+    step_name: str | None = None
+    tool: str | None = None
+    arguments: dict[str, Any] = Field(default_factory=dict)
+    reason: str | None = None
+
+
 class TaskResult(BaseModel):
     task: Task
     plan: Plan
@@ -66,3 +74,4 @@ class TaskResult(BaseModel):
     verifier: VerifierResult | None = None
     status: TaskStatus
     error: str | None = None
+    summary: str | None = None

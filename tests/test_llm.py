@@ -222,31 +222,38 @@ def test_llm_planner_with_mocked_groq_and_security_enforcement(
     )
     (tmp_path / ".env").write_text("SECRET=must-never-leak", encoding="utf-8")
 
-    plan_json = json.dumps(
+    decisions = [
         {
-            "supported": True,
-            "steps": [
-                {
-                    "name": "List workspace files",
-                    "tool": "list_files",
-                    "arguments": {"max_entries": 50, "max_depth": 2},
-                },
-                {
-                    "name": "Read project metadata",
-                    "tool": "read_text",
-                    "arguments": {"path": "pyproject.toml"},
-                },
-                {
-                    "name": "Create project summary report",
-                    "tool": "create_report",
-                    "arguments": {},
-                },
-            ],
-        }
-    )
+            "decision": "action",
+            "step_name": "List workspace files",
+            "tool": "list_files",
+            "arguments": {"max_entries": 50, "max_depth": 2},
+        },
+        {
+            "decision": "action",
+            "step_name": "Read project metadata",
+            "tool": "read_text",
+            "arguments": {"path": "pyproject.toml"},
+        },
+        {
+            "decision": "action",
+            "step_name": "Create project summary report",
+            "tool": "create_report",
+            "arguments": {},
+        },
+        {
+            "decision": "complete",
+            "reason": "Workspace listed, metadata read, and PROJECT_SUMMARY.md verified.",
+        },
+    ]
 
     def ok_opener(request, timeout: float):
-        return _FakeHTTPResponse(_groq_chat_payload(plan_json))
+        body = json.loads(request.data.decode("utf-8"))
+        state = json.loads(body["messages"][1]["content"])
+        obs_count = len(state["observations"])
+        return _FakeHTTPResponse(
+            _groq_chat_payload(json.dumps(decisions[obs_count]))
+        )
 
     planner = LLMPlanner(GroqLLMProvider(opener=ok_opener))
 
@@ -285,27 +292,18 @@ def test_security_policy_denies_protected_and_outside_paths_proposed_by_llm(
     (tmp_path / "outside.txt").write_text("outside-secret", encoding="utf-8")
 
     for target_path in (".env", "../outside.txt"):
-        plan_json = json.dumps(
+        action_json = json.dumps(
             {
-                "supported": True,
-                "steps": [
-                    {
-                        "name": "Read sensitive file",
-                        "tool": "read_text",
-                        "arguments": {"path": target_path},
-                    },
-                    {
-                        "name": "Create report",
-                        "tool": "create_report",
-                        "arguments": {},
-                    },
-                ],
+                "decision": "action",
+                "step_name": "Read sensitive file",
+                "tool": "read_text",
+                "arguments": {"path": target_path},
             }
         )
         planner = LLMPlanner(
             GroqLLMProvider(
-                opener=lambda req, timeout, pj=plan_json: _FakeHTTPResponse(
-                    _groq_chat_payload(pj)
+                opener=lambda req, timeout, aj=action_json: _FakeHTTPResponse(
+                    _groq_chat_payload(aj)
                 )
             )
         )
@@ -377,30 +375,35 @@ def test_cli_with_mocked_groq_end_to_end(
     )
     monkeypatch.setenv("GROQ_API_KEY", "gsk_test_key")
 
-    plan_json = json.dumps(
+    decisions = [
+        {"decision": "action", "step_name": "List", "tool": "list_files", "arguments": {}},
         {
-            "supported": True,
-            "steps": [
-                {"name": "List", "tool": "list_files", "arguments": {}},
-                {
-                    "name": "Read metadata",
-                    "tool": "read_text",
-                    "arguments": {"path": "pyproject.toml"},
-                },
-                {
-                    "name": "Create report",
-                    "tool": "create_report",
-                    "arguments": {},
-                },
-            ],
-        }
-    )
+            "decision": "action",
+            "step_name": "Read metadata",
+            "tool": "read_text",
+            "arguments": {"path": "pyproject.toml"},
+        },
+        {
+            "decision": "action",
+            "step_name": "Create report",
+            "tool": "create_report",
+            "arguments": {},
+        },
+        {
+            "decision": "complete",
+            "reason": "Report created and verified.",
+        },
+    ]
 
     def ok_urlopen(request, timeout: float):
         body = json.loads(request.data.decode("utf-8"))
         assert body["model"] == "llama-3.1-8b-instant"
         assert timeout == 15.0
-        return _FakeHTTPResponse(_groq_chat_payload(plan_json))
+        state = json.loads(body["messages"][1]["content"])
+        obs_count = len(state["observations"])
+        return _FakeHTTPResponse(
+            _groq_chat_payload(json.dumps(decisions[obs_count]))
+        )
 
     monkeypatch.setattr("urllib.request.urlopen", ok_urlopen)
     code = cli_main(

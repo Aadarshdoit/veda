@@ -209,42 +209,43 @@ def test_api_runs_with_llm_planner_and_enforces_security_without_key_leak(
                 return LLMResponse(
                     content=json.dumps(
                         {
-                            "supported": True,
-                            "steps": [
-                                {
-                                    "name": "Shell",
-                                    "tool": "run_shell",
-                                    "arguments": {},
-                                }
-                            ],
+                            "decision": "action",
+                            "step_name": "Shell",
+                            "tool": "run_shell",
+                            "arguments": {},
                         }
                     ),
                     model=self.model_id,
                     provider=self.provider_name,
                 )
+            state = json.loads(messages[1].content)
+            obs_count = len(state["observations"])
+            decisions = [
+                {
+                    "decision": "action",
+                    "step_name": "List workspace",
+                    "tool": "list_files",
+                    "arguments": {},
+                },
+                {
+                    "decision": "action",
+                    "step_name": "Read metadata",
+                    "tool": "read_text",
+                    "arguments": {"path": "pyproject.toml"},
+                },
+                {
+                    "decision": "action",
+                    "step_name": "Create report",
+                    "tool": "create_report",
+                    "arguments": {},
+                },
+                {
+                    "decision": "complete",
+                    "reason": "Report created and verified.",
+                },
+            ]
             return LLMResponse(
-                content=json.dumps(
-                    {
-                        "supported": True,
-                        "steps": [
-                            {
-                                "name": "List workspace",
-                                "tool": "list_files",
-                                "arguments": {},
-                            },
-                            {
-                                "name": "Read metadata",
-                                "tool": "read_text",
-                                "arguments": {"path": "pyproject.toml"},
-                            },
-                            {
-                                "name": "Create report",
-                                "tool": "create_report",
-                                "arguments": {},
-                            },
-                        ],
-                    }
-                ),
+                content=json.dumps(decisions[obs_count]),
                 model=self.model_id,
                 provider=self.provider_name,
             )
@@ -271,22 +272,26 @@ def test_api_runs_with_llm_planner_and_enforces_security_without_key_leak(
         status_bad, payload_bad = post_json(
             host, port, {"objective": "Run a shell command"}
         )
-        assert status_bad == 422
-        assert payload_bad["error"] == "plan validation failed"
+        assert status_bad == 200
+        assert payload_bad["result"]["status"] == "failed"
+        assert "invalid model action" in payload_bad["result"]["error"]
 
         provider.mode = "rate_limit"
         status_rl, payload_rl = post_json(
             host, port, {"objective": "Summarize"}
         )
-        assert status_rl == 429
+        assert status_rl == 200
+        assert payload_rl["result"]["status"] == "failed"
+        assert "LLMRateLimitError" in payload_rl["result"]["error"]
         assert secret not in json.dumps(payload_rl)
 
         provider.mode = "auth_error"
         status_auth, payload_auth = post_json(
             host, port, {"objective": "Summarize"}
         )
-        assert status_auth == 502
-        assert payload_auth["error"] == "LLM planning failed"
+        assert status_auth == 200
+        assert payload_auth["result"]["status"] == "failed"
+        assert "LLMAuthenticationError" in payload_auth["result"]["error"]
     finally:
         server.shutdown()
         thread.join()
