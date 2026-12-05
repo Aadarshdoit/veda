@@ -64,14 +64,21 @@ def cli_main(argv: Sequence[str] | None = None) -> int:
         workspace=config.workspace,
         approve_write=config.approve_write,
         planner=planner,
+        memory_db_path=config.resolved_memory_db_path(),
     )
     try:
         result = runtime.run(args.task)
     except (LLMError, PlanValidationError, ValidationError) as exc:
         print(f"Task error: {exc}")
         return 1
+    finally:
+        runtime.close()
 
     print(f"Task status: {result.status.value}")
+    if result.task_id is not None:
+        print(f"Task ID: {result.task_id}")
+    if result.memory_error:
+        print(f"Execution history error: {result.memory_error}")
     if result.summary:
         print(f"Summary: {result.summary}")
     if result.error:

@@ -20,6 +20,7 @@ from veda.llm import (
     LLMProviderError,
     LLMRateLimitError,
     LLMResponseError,
+    LLMTimeoutError,
     create_llm_provider,
 )
 from veda.models import TaskStatus
@@ -176,8 +177,15 @@ def test_groq_provider_maps_network_and_timeout_errors(
         raise TimeoutError("timed out")
 
     provider = GroqLLMProvider(opener=timeout_opener)
-    with pytest.raises(LLMNetworkError, match="TimeoutError"):
+    with pytest.raises(LLMTimeoutError, match="TimeoutError"):
         provider.generate([LLMMessage(role="user", content="Plan")])
+
+    def wrapped_timeout_opener(request, timeout: float):
+        raise urllib.error.URLError(TimeoutError("timed out"))
+
+    wrapped_provider = GroqLLMProvider(opener=wrapped_timeout_opener)
+    with pytest.raises(LLMTimeoutError, match="TimeoutError"):
+        wrapped_provider.generate([LLMMessage(role="user", content="Plan")])
 
     def url_error_opener(request, timeout: float):
         raise urllib.error.URLError("dns lookup failed")

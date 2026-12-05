@@ -41,6 +41,25 @@ def test_config_rejects_protected_directory_as_workspace(
         VedaConfig(workspace=private_workspace)
 
 
+def test_config_accepts_injected_memory_path_outside_workspace(
+    tmp_path: Path,
+) -> None:
+    memory_path = tmp_path.parent / "veda-test-memory.db"
+    config = VedaConfig(workspace=tmp_path, memory_db_path=memory_path)
+
+    assert config.resolved_memory_db_path() == memory_path.resolve()
+
+
+def test_config_rejects_memory_path_inside_workspace(
+    tmp_path: Path,
+) -> None:
+    with pytest.raises(ValidationError, match="inside the project workspace"):
+        VedaConfig(
+            workspace=tmp_path,
+            memory_db_path=tmp_path / "veda_memory.db",
+        )
+
+
 def test_config_does_not_reject_protected_word_in_ancestor(
     tmp_path: Path,
 ) -> None:

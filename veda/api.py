@@ -5,18 +5,28 @@ import json
 from pathlib import Path
 import sys
 from urllib.parse import urlsplit
-from uuid import uuid4
 
 from pydantic import ValidationError
 
 from .config import VedaConfig
+from .conversation import (
+    MAX_CONVERSATION_MESSAGE_LENGTH,
+    MAX_CONVERSATION_REQUEST_BYTES,
+    MAX_CONVERSATION_SESSION_ID_LENGTH,
+    ConversationService,
+)
 from .llm import (
+    LLMAuthenticationError,
     LLMConfigurationError,
     LLMError,
+    LLMNetworkError,
     LLMRateLimitError,
+    LLMTimeoutError,
+    LLMProvider,
     SUPPORTED_PROVIDERS,
+    create_llm_provider,
 )
-from .planner import PlanValidationError, Planner, create_planner
+from .planner import LLMPlanner, PlanValidationError, Planner, create_planner
 from .runtime import AgentRuntime
 
 _LOCAL_HOSTS = {"127.0.0.1", "::1", "localhost"}
@@ -61,13 +71,36 @@ def create_server(
     config: VedaConfig,
     port: int = 8765,
     planner: Planner | None = None,
+    conversation_provider: LLMProvider | None = None,
 ) -> ThreadingHTTPServer:
     resolved_planner = planner if planner is not None else create_planner(config)
+    if conversation_provider is None:
+        if isinstance(resolved_planner, LLMPlanner):
+            conversation_provider = resolved_planner.provider
+        elif config.provider == "groq":
+            conversation_provider = create_llm_provider(
+                config.provider,
+                model=config.model,
+                timeout=config.timeout,
+            )
+    conversation_service = (
+        ConversationService(conversation_provider)
+        if conversation_provider is not None
+        else None
+    )
     runtime = AgentRuntime(
         workspace=config.workspace,
         approve_write=config.approve_write,
         planner=resolved_planner,
+        memory_db_path=config.resolved_memory_db_path(),
     )
+
+    class VedaHTTPServer(ThreadingHTTPServer):
+        def server_close(self) -> None:
+            try:
+                super().server_close()
+            finally:
+                runtime.close()
 
     class VedaApiHandler(BaseHTTPRequestHandler):
         def _send_json(self, status: int, payload: dict[str, object]) -> None:
@@ -105,7 +138,11 @@ def create_server(
             if not self._local_request_allowed():
                 self._send_json(403, {"error": "local requests only"})
                 return
-            if urlsplit(self.path).path != "/api/tasks":
+            request_path = urlsplit(self.path).path
+            if request_path == "/api/conversations":
+                self._handle_conversation()
+                return
+            if request_path != "/api/tasks":
                 self._send_json(404, {"error": "not found"})
                 return
             content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
@@ -188,13 +225,119 @@ def create_server(
             self._send_json(
                 200,
                 {
-                    "task_id": str(uuid4()),
+                    "task_id": result.task_id,
                     "created_at": datetime.now(timezone.utc).isoformat(),
                     "result": result.model_dump(mode="json"),
                 },
             )
 
-    return ThreadingHTTPServer(("127.0.0.1", port), VedaApiHandler)
+        def _handle_conversation(self) -> None:
+            content_type = self.headers.get("Content-Type", "").split(";", 1)[0]
+            if content_type.strip().lower() != "application/json":
+                self._send_json(415, {"error": "application/json is required"})
+                return
+            try:
+                content_length = int(self.headers.get("Content-Length", ""))
+            except ValueError:
+                self._send_json(
+                    400, {"error": "a valid Content-Length is required"}
+                )
+                return
+            if content_length < 1:
+                self._send_json(400, {"error": "request body is required"})
+                return
+            if content_length > MAX_CONVERSATION_REQUEST_BYTES:
+                self._send_json(
+                    413, {"error": "request body exceeds the size limit"}
+                )
+                return
+            try:
+                payload = json.loads(self.rfile.read(content_length))
+            except (json.JSONDecodeError, UnicodeDecodeError, RecursionError):
+                self._send_json(
+                    400, {"error": "request body must be valid JSON"}
+                )
+                return
+            if (
+                not isinstance(payload, dict)
+                or set(payload) != {"session_id", "message"}
+                or not isinstance(payload["session_id"], str)
+                or not isinstance(payload["message"], str)
+            ):
+                self._send_json(
+                    400,
+                    {
+                        "error": (
+                            "request must contain only string session_id and message"
+                        )
+                    },
+                )
+                return
+
+            session_id = payload["session_id"].strip()
+            message = payload["message"].strip()
+            if not session_id or len(session_id) > MAX_CONVERSATION_SESSION_ID_LENGTH:
+                self._send_json(
+                    400, {"error": "session_id is empty or too long"}
+                )
+                return
+            if not message:
+                self._send_json(400, {"error": "message must not be empty"})
+                return
+            if len(message) > MAX_CONVERSATION_MESSAGE_LENGTH:
+                self._send_json(
+                    413, {"error": "message exceeds the size limit"}
+                )
+                return
+            if conversation_service is None:
+                self._send_json(
+                    503,
+                    {"error": "conversation requires an enabled LLM provider"},
+                )
+                return
+
+            try:
+                answer = conversation_service.respond(session_id, message)
+            except ValueError as exc:
+                self._send_json(400, {"error": str(exc)})
+                return
+            except LLMRateLimitError:
+                self._send_json(
+                    429, {"error": "conversation provider rate limit exceeded"}
+                )
+                return
+            except LLMTimeoutError:
+                self._send_json(
+                    504, {"error": "conversation provider request timed out"}
+                )
+                return
+            except LLMConfigurationError:
+                self._send_json(
+                    503, {"error": "conversation provider is unavailable"}
+                )
+                return
+            except LLMAuthenticationError:
+                self._send_json(
+                    502, {"error": "conversation provider authentication failed"}
+                )
+                return
+            except LLMNetworkError:
+                self._send_json(
+                    502, {"error": "conversation provider could not be reached"}
+                )
+                return
+            except LLMError:
+                self._send_json(
+                    502, {"error": "conversation provider returned an error"}
+                )
+                return
+
+            self._send_json(
+                200,
+                {"session_id": session_id, "response": answer},
+            )
+
+    return VedaHTTPServer(("127.0.0.1", port), VedaApiHandler)
 
 
 def build_parser() -> argparse.ArgumentParser:

@@ -3,19 +3,22 @@ import {
   Activity, AlertTriangle, Archive, ArrowDownRight, ArrowRight, BookOpen,
   Brain, Check, ChevronDown, ChevronLeft, Circle, Clock3, Command, FileText,
   FolderKanban, Globe2, Layers2, ListChecks, LockKeyhole, PanelLeftClose,
-  PanelLeftOpen, Plus, Search, Settings2, ShieldCheck, Sparkles,
+  MessageSquare, PanelLeftOpen, Plus, Search, Send, Settings2, ShieldCheck, Sparkles,
   TerminalSquare, Wrench, X, Zap,
 } from "lucide-react";
 import {
   demoApprovals, demoArtifacts, demoEvents, demoMemory, demoSources, demoTasks,
 } from "./demo";
-import { fetchV1Health, submitV1Objective } from "./api";
+import {
+  fetchV1Health, submitConversationMessage, submitV1Objective,
+} from "./api";
 import type {
-  AgentEvent, ApprovalRequest, MemoryRecord, Task, V1HealthResponse, V1TaskResponse,
+  AgentEvent, ApprovalRequest, ConversationMessage, MemoryRecord, Task,
+  V1HealthResponse, V1TaskResponse,
 } from "./models";
 
 type Section =
-  | "Command Center" | "Tasks" | "Approvals" | "Projects" | "Research"
+  | "Command Center" | "Conversation" | "Tasks" | "Approvals" | "Projects" | "Research"
   | "Memory" | "Artifacts" | "Skills" | "Activity" | "Settings";
 type InspectorTab =
   | "Activity" | "Tools" | "Research" | "Observations" | "Decisions"
@@ -23,6 +26,7 @@ type InspectorTab =
 
 const navigation: { name: Section; icon: typeof Command }[] = [
   { name: "Command Center", icon: Command },
+  { name: "Conversation", icon: MessageSquare },
   { name: "Tasks", icon: ListChecks },
   { name: "Approvals", icon: ShieldCheck },
   { name: "Projects", icon: FolderKanban },
@@ -113,6 +117,13 @@ function App() {
   const [apiChecking, setApiChecking] = useState(true);
   const [submitting, setSubmitting] = useState(false);
   const [objectiveError, setObjectiveError] = useState("");
+  const [conversationSessionId, setConversationSessionId] = useState(
+    () => crypto.randomUUID(),
+  );
+  const [conversationMessages, setConversationMessages] = useState<ConversationMessage[]>([]);
+  const [conversationInput, setConversationInput] = useState("");
+  const [conversationLoading, setConversationLoading] = useState(false);
+  const [conversationError, setConversationError] = useState("");
 
   useEffect(() => {
     let active = true;
@@ -178,6 +189,54 @@ function App() {
     }
   }
 
+  async function sendConversationMessage(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const message = conversationInput.trim();
+    if (!message || conversationLoading || !apiHealth) return;
+
+    setConversationMessages((current) => [
+      ...current,
+      { id: crypto.randomUUID(), role: "user", content: message },
+    ]);
+    setConversationInput("");
+    setConversationLoading(true);
+    setConversationError("");
+    try {
+      const response = await submitConversationMessage(
+        conversationSessionId,
+        message,
+      );
+      setConversationMessages((current) => [
+        ...current,
+        {
+          id: crypto.randomUUID(),
+          role: "assistant",
+          content: response.response,
+        },
+      ]);
+    } catch (error) {
+      const message = error instanceof Error
+        ? error.message
+        : "The conversation request failed.";
+      setConversationError(
+        message,
+      );
+      if (message.startsWith("Cannot reach the local VEDA API")) {
+        setApiHealth(null);
+      }
+    } finally {
+      setConversationLoading(false);
+    }
+  }
+
+  function startNewConversation() {
+    if (conversationLoading) return;
+    setConversationSessionId(crypto.randomUUID());
+    setConversationMessages([]);
+    setConversationInput("");
+    setConversationError("");
+  }
+
   function decideApproval(id: string, status: "approved" | "denied") {
     setApprovals((current) =>
       current.map((approval) => approval.id === id ? { ...approval, status } : approval),
@@ -238,7 +297,7 @@ function App() {
         </header>
         <div className="demo-notice">
           <div className="demo-notice-icon">{apiHealth ? <ShieldCheck size={14} /> : <AlertTriangle size={14} />}</div>
-          <span><strong>{apiHealth ? "V1 TASK API" : "DEMO ENVIRONMENT"}</strong><span className="notice-divider">/</span> {apiHealth ? "Command Center uses the local Python V1 runtime. Other sections and their sample records remain in DEMO MODE." : "Local V1 API is offline. Sample records are illustrative; objectives cannot be executed until the API is started."}</span>
+          <span><strong>{apiHealth ? "V1 LOCAL API" : "DEMO ENVIRONMENT"}</strong><span className="notice-divider">/</span> {apiHealth ? "Command Center uses the controlled task runtime. Conversation uses the configured LLM provider without executing tools." : "Local V1 API is offline. Start it to enable task execution and conversation."}</span>
           <button aria-label="Dismiss demo notice" onClick={(event) => event.currentTarget.parentElement?.classList.add("dismissed")}><X size={14} /></button>
         </div>
         <div className="page-scroll">
@@ -262,6 +321,19 @@ function App() {
               expandedEvent={expandedEvent}
               setExpandedEvent={setExpandedEvent}
               onDecision={decideApproval}
+            />
+          )}
+          {section === "Conversation" && (
+            <ConversationView
+              apiHealth={apiHealth}
+              apiChecking={apiChecking}
+              messages={conversationMessages}
+              input={conversationInput}
+              loading={conversationLoading}
+              error={conversationError}
+              onInputChange={setConversationInput}
+              onSubmit={sendConversationMessage}
+              onNewConversation={startNewConversation}
             />
           )}
           {section === "Tasks" && (
@@ -386,6 +458,111 @@ function CommandWorkspace(props: CommandWorkspaceProps) {
         <div className="workspace-footnote"><ShieldCheck size={14} /> {task.execution ? "Execution and security decisions returned by the local Python V1 runtime." : "Demo task activity is illustrative; V1 tools are only shown as executed when a real result is present."}</div>
       </section>
       <IntelligencePanel {...props} />
+    </div>
+  );
+}
+
+interface ConversationViewProps {
+  apiHealth: V1HealthResponse | null;
+  apiChecking: boolean;
+  messages: ConversationMessage[];
+  input: string;
+  loading: boolean;
+  error: string;
+  onInputChange: (value: string) => void;
+  onSubmit: (event: FormEvent<HTMLFormElement>) => void;
+  onNewConversation: () => void;
+}
+
+function ConversationView(props: ConversationViewProps) {
+  return (
+    <div className="content-page conversation-page">
+      <PageHeader
+        eyebrow="VEDA / CONVERSATION"
+        title="Conversation"
+        description="Ask questions and explore ideas without starting a task or running tools."
+        action={
+          <button
+            className="quiet-button"
+            onClick={props.onNewConversation}
+            disabled={props.loading}
+          >
+            <Plus size={14} /> New conversation
+          </button>
+        }
+      />
+      <section className="conversation-shell" aria-label="Conversation">
+        <div className="conversation-privacy">
+          <LockKeyhole size={14} />
+          <span>
+            Separate from task execution. This session is temporary and is cleared
+            when VEDA restarts.
+          </span>
+        </div>
+        <div className="conversation-thread" aria-live="polite">
+          {!props.messages.length && !props.loading && (
+            <div className="conversation-empty">
+              <MessageSquare size={22} />
+              <strong>What would you like to discuss?</strong>
+              <span>
+                Ask a question, request an explanation, or think through an idea.
+              </span>
+            </div>
+          )}
+          {props.messages.map((message) => (
+            <article
+              className={`conversation-message ${message.role}`}
+              key={message.id}
+            >
+              <span>{message.role === "user" ? "YOU" : "VEDA"}</span>
+              <p>{message.content}</p>
+            </article>
+          ))}
+          {props.loading && (
+            <div className="conversation-loading" role="status">
+              <span className="live-mark" /> VEDA is responding…
+            </div>
+          )}
+        </div>
+        {props.error && (
+          <div className="conversation-error" role="alert">
+            {props.error}
+          </div>
+        )}
+        <form className="conversation-composer" onSubmit={props.onSubmit}>
+          <textarea
+            value={props.input}
+            onChange={(event) => props.onInputChange(event.target.value)}
+            placeholder="Write a message…"
+            maxLength={4000}
+            rows={3}
+            aria-label="Message"
+          />
+          <div className="conversation-composer-footer">
+            <span>
+              {props.apiChecking
+                ? "Checking local API…"
+                : props.apiHealth
+                  ? "Conversation does not have access to tools or files."
+                  : "Start the local VEDA API to enable conversation."}
+            </span>
+            <span className="conversation-count">{props.input.length}/4000</span>
+            <button
+              type="submit"
+              className="primary-button"
+              disabled={
+                !props.input.trim() ||
+                !props.apiHealth ||
+                props.apiChecking ||
+                props.loading
+              }
+            >
+              {props.loading ? "Sending…" : "Send"}
+              <Send size={14} />
+            </button>
+          </div>
+        </form>
+      </section>
     </div>
   );
 }

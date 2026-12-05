@@ -75,6 +75,17 @@ export interface V1TaskResponse {
   result: V1TaskResult;
 }
 
+export interface ConversationMessage {
+  id: string;
+  role: "user" | "assistant";
+  content: string;
+}
+
+export interface V1ConversationResponse {
+  session_id: string;
+  response: string;
+}
+
 export interface ToolCall {
   tool: string;
   arguments: Record<string, unknown>;

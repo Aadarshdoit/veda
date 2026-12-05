@@ -75,3 +75,5 @@ class TaskResult(BaseModel):
     status: TaskStatus
     error: str | None = None
     summary: str | None = None
+    task_id: str | None = None
+    memory_error: str | None = None

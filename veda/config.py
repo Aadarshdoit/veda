@@ -3,10 +3,11 @@ import os
 from pathlib import Path
 from typing import Any, Literal
 
-from pydantic import field_validator
+from pydantic import field_validator, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 from .llm import DEFAULT_GROQ_MODEL, DEFAULT_LLM_TIMEOUT, DEFAULT_PROVIDER
+from .memory import default_memory_db_path, validate_memory_db_path
 from .security import is_protected_workspace
 
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -87,6 +88,7 @@ class VedaConfig(BaseSettings):
     provider: Literal["mock", "groq"] = DEFAULT_PROVIDER
     model: str = DEFAULT_GROQ_MODEL
     timeout: float = DEFAULT_LLM_TIMEOUT
+    memory_db_path: Path | None = None
 
     def __init__(self, **values: Any) -> None:
         load_env_file()
@@ -144,3 +146,29 @@ class VedaConfig(BaseSettings):
             return resolved
         except (OSError, RuntimeError) as exc:
             raise ValueError("workspace path could not be resolved") from exc
+
+    @field_validator("memory_db_path", mode="before")
+    @classmethod
+    def memory_db_path_must_not_be_blank(cls, value: object) -> object:
+        if isinstance(value, str) and not value.strip():
+            raise ValueError("memory_db_path must not be blank")
+        return value
+
+    @model_validator(mode="after")
+    def validate_memory_location(self) -> "VedaConfig":
+        target = (
+            self.memory_db_path
+            if self.memory_db_path is not None
+            else default_memory_db_path()
+        )
+        validated = validate_memory_db_path(target, self.workspace)
+        if self.memory_db_path is not None:
+            self.memory_db_path = validated
+        return self
+
+    def resolved_memory_db_path(self) -> Path:
+        if self.memory_db_path is not None:
+            return self.memory_db_path
+        return validate_memory_db_path(
+            default_memory_db_path(), self.workspace
+        )

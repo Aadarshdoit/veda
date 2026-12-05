@@ -36,6 +36,10 @@ class LLMNetworkError(LLMError):
     """Raised when a network or timeout failure occurs."""
 
 
+class LLMTimeoutError(LLMNetworkError):
+    """Raised when a provider request times out."""
+
+
 class LLMProviderError(LLMError):
     """Raised when the provider returns an HTTP error status."""
 
@@ -194,7 +198,19 @@ class GroqLLMProvider:
             raise LLMProviderError(
                 f"Groq API error (HTTP {exc.code}){suffix}"
             ) from exc
-        except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        except TimeoutError as exc:
+            raise LLMTimeoutError(
+                "Groq network request failed (TimeoutError)"
+            ) from exc
+        except urllib.error.URLError as exc:
+            if isinstance(exc.reason, TimeoutError):
+                raise LLMTimeoutError(
+                    "Groq network request failed (TimeoutError)"
+                ) from exc
+            raise LLMNetworkError(
+                f"Groq network request failed ({type(exc).__name__})"
+            ) from exc
+        except OSError as exc:
             raise LLMNetworkError(
                 f"Groq network request failed ({type(exc).__name__})"
             ) from exc

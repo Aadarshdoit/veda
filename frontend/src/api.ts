@@ -2,6 +2,7 @@ import type {
   TaskStatus,
   V1HealthResponse,
   V1TaskResponse,
+  V1ConversationResponse,
   V1PlanStepResult,
   V1ToolObservation,
   V1VerifierResult,
@@ -152,4 +153,26 @@ export async function submitV1Objective(objective: string): Promise<V1TaskRespon
     body: JSON.stringify({ objective }),
   });
   return parseTaskResponse(payload);
+}
+
+export async function submitConversationMessage(
+  sessionId: string,
+  message: string,
+): Promise<V1ConversationResponse> {
+  const payload = await requestJson("/api/conversations", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ session_id: sessionId, message }),
+  });
+  if (
+    !isRecord(payload) ||
+    payload.session_id !== sessionId ||
+    typeof payload.response !== "string"
+  ) {
+    throw new Error("Local VEDA API returned an invalid conversation response.");
+  }
+  return {
+    session_id: sessionId,
+    response: payload.response,
+  };
 }
